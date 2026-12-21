@@ -38,6 +38,7 @@ class SubtitleService : Service() {
     private var isDownloadingModel = false
     private var isServiceRunning = false
     private var isListening = false
+    private var downloadAttempts = 0
 
     private val channelId = "autosub_ar_channel"
     private val notificationId = 1001
@@ -50,15 +51,14 @@ class SubtitleService : Service() {
         createNotificationChannel()
         startForeground(notificationId, buildNotification("جاري تجهيز خدمة الترجمة..."))
         createOverlayView()
-        setupOfflineTranslator()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         isServiceRunning = true
-        if (!isModelReady && !isDownloadingModel) {
-            setupOfflineTranslator()
-        } else if (isModelReady) {
+        if (isModelReady) {
             startSpeechRecognition()
+        } else if (!isDownloadingModel) {
+            setupOfflineTranslator()
         }
         return START_STICKY
     }
@@ -120,7 +120,7 @@ class SubtitleService : Service() {
         }
 
         val tv = TextView(this).apply {
-            text = "جاري تجهيز نموذج الترجمة الأوفلاين (أول مرة فقط)..."
+            text = "اضغط هنا لبدء تنزيل النموذج أو التشغيل"
             setTextColor(Color.WHITE)
             textSize = 16f
             gravity = Gravity.CENTER
@@ -128,7 +128,7 @@ class SubtitleService : Service() {
             setBackgroundColor(Color.parseColor("#D9121212"))
             setOnClickListener {
                 if (!isModelReady && !isDownloadingModel) {
-                    setOverlayText("إعادة محاولة تنزيل النموذج...")
+                    downloadAttempts = 0
                     setupOfflineTranslator()
                 } else if (isModelReady && !isListening) {
                     startSpeechRecognition()
@@ -150,9 +150,12 @@ class SubtitleService : Service() {
     }
 
     private fun setupOfflineTranslator() {
+        if (isDownloadingModel) return
         isDownloadingModel = true
         isModelReady = false
-        setOverlayText("جاري تجهيز نموذج الترجمة الأوفلاين (أول مرة فقط)...")
+        downloadAttempts += 1
+
+        setOverlayText("جاري تنزيل النموذج (محاولة $downloadAttempts)...")
         updateNotification("جاري تنزيل نموذج الترجمة...")
 
         try {
@@ -168,11 +171,21 @@ class SubtitleService : Service() {
         val client = Translation.getClient(options)
         translator = client
 
-        // بدون اشتراط Wi-Fi فقط حتى يعمل على البيانات أو الواي فاي
         val conditions = DownloadConditions.Builder().build()
+
+        // مهلة أمان 90 ثانية عشان ما يفضلش معلق للأبد
+        val timeoutRunnable = Runnable {
+            if (isDownloadingModel && !isModelReady) {
+                isDownloadingModel = false
+                setOverlayText("التنزيل أخذ وقت أطول من المعتاد\n(اضغط هنا لإعادة المحاولة)")
+                updateNotification("تأخر تنزيل النموذج")
+            }
+        }
+        mainHandler.postDelayed(timeoutRunnable, 90_000L)
 
         client.downloadModelIfNeeded(conditions)
             .addOnSuccessListener {
+                mainHandler.removeCallbacks(timeoutRunnable)
                 isDownloadingModel = false
                 isModelReady = true
                 setOverlayText("جاهز! جاري الاستماع للصوت...")
@@ -182,6 +195,7 @@ class SubtitleService : Service() {
                 }
             }
             .addOnFailureListener { e ->
+                mainHandler.removeCallbacks(timeoutRunnable)
                 isDownloadingModel = false
                 isModelReady = false
                 val reason = e.localizedMessage ?: e.javaClass.simpleName
@@ -189,6 +203,7 @@ class SubtitleService : Service() {
                 updateNotification("فشل تنزيل النموذج")
             }
             .addOnCanceledListener {
+                mainHandler.removeCallbacks(timeoutRunnable)
                 isDownloadingModel = false
                 isModelReady = false
                 setOverlayText("تم إلغاء التنزيل (اضغط هنا لإعادة المحاولة)")
@@ -224,7 +239,7 @@ class SubtitleService : Service() {
                 speechRecognizer?.startListening(intent)
             } catch (e: Exception) {
                 isListening = false
-                setOverlayText("خطأ في تشغيل الميكروفون: ${e.localizedMessage ?: "غير معروف"}")
+                setOverlayText("خطأ في الميكروفون: ${e.localizedMessage ?: "غير معروف"}")
             }
         }
     }
