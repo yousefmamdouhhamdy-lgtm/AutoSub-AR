@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -18,63 +19,58 @@ import android.speech.SpeechRecognizer
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.TextView
-import com.google.mlkit.common.model.DownloadConditions
-import com.google.mlkit.nl.translate.TranslateLanguage
-import com.google.mlkit.nl.translate.Translation
-import com.google.mlkit.nl.translate.Translator
-import com.google.mlkit.nl.translate.TranslatorOptions
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 
 class SubtitleService : Service() {
 
     private lateinit var windowManager: WindowManager
     private var subtitleView: TextView? = null
     private var speechRecognizer: SpeechRecognizer? = null
-    private var translator: Translator? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
 
+    private var apiKey: String = ""
     private var lastTranslatedText: String = ""
-    private var isModelReady = false
+    private var isTranslating = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        val prefs = getSharedPreferences("autosub_prefs", Context.MODE_PRIVATE)
+        apiKey = prefs.getString("gemini_api_key", "") ?: ""
+
         createNotificationChannel()
         val notification = Notification.Builder(this, "autosub_channel")
             .setContentTitle("AutoSub AR")
-            .setContentText("الترجمة الأوفلاين قيد التشغيل...")
+            .setContentText("الترجمة الفورية قيد التشغيل...")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .build()
         startForeground(1, notification)
 
         showOverlay()
-        setupOfflineTranslator()
-    }
-
-    private fun setupOfflineTranslator() {
-        updateSubtitle("جاري تجهيز نموذج الترجمة الأوفلاين (أول مرة فقط)...")
-        val options = TranslatorOptions.Builder()
-            .setSourceLanguage(TranslateLanguage.ENGLISH)
-            .setTargetLanguage(TranslateLanguage.ARABIC)
-            .build()
-        translator = Translation.getClient(options)
-
-        val conditions = DownloadConditions.Builder().build()
-        translator?.downloadModelIfNeeded(conditions)
-            ?.addOnSuccessListener {
-                isModelReady = true
-                updateSubtitle("جاهز! جاري الاستماع للصوت...")
-                startListening()
-            }
-            ?.addOnFailureListener { e ->
-                updateSubtitle("تأكد من الاتصال بالنت لأول مرة لتحميل النموذج: ${e.localizedMessage}")
-            }
+        startListening()
     }
 
     private fun showOverlay() {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         subtitleView = TextView(this).apply {
-            text = "جاري التشغيل..."
+            text = "جاري الاستماع..."
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#CC000000"))
             textSize = 18f
@@ -118,20 +114,24 @@ class SubtitleService : Service() {
                     override fun onEndOfSpeech() {}
 
                     override fun onError(error: Int) {
-                        mainHandler.postDelayed({ startListening() }, 1000)
+                        // انتظار أطول عشان الموبايل والفيديو ما يتقلوش
+                        mainHandler.postDelayed({ startListening() }, 1500)
                     }
 
                     override fun onResults(results: Bundle?) {
                         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         val spoken = matches?.firstOrNull()?.trim()
-                        if (!spoken.isNullOrEmpty() && spoken != lastTranslatedText) {
+                        if (!spoken.isNullOrEmpty() && spoken != lastTranslatedText && !isTranslating) {
                             lastTranslatedText = spoken
-                            translateOffline(spoken)
+                            translateWithGemini(spoken)
                         }
-                        mainHandler.postDelayed({ startListening() }, 600)
+                        mainHandler.postDelayed({ startListening() }, 1000)
                     }
 
-                    override fun onPartialResults(partialResults: Bundle?) {}
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        // تم إيقاف الترجمة الجزئية لتخفيف الضغط على الفيديو والـ API
+                    }
+
                     override fun onEvent(eventType: Int, params: Bundle?) {}
                 })
 
@@ -147,15 +147,58 @@ class SubtitleService : Service() {
         }
     }
 
-    private fun translateOffline(englishText: String) {
-        if (!isModelReady) return
-        translator?.translate(englishText)
-            ?.addOnSuccessListener { arabicText ->
-                updateSubtitle(arabicText)
+    private fun translateWithGemini(englishText: String) {
+        if (apiKey.isEmpty()) {
+            updateSubtitle("مفتاح API غير موجود")
+            return
+        }
+
+        isTranslating = true
+        serviceScope.launch {
+            try {
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$apiKey"
+                val prompt = "Translate this English subtitle into natural concise Arabic. Output ONLY the Arabic translation:\n$englishText"
+
+                val bodyJson = JSONObject().apply {
+                    put("contents", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("parts", JSONArray().apply {
+                                put(JSONObject().apply {
+                                    put("text", prompt)
+                                })
+                            })
+                        })
+                    })
+                }
+
+                val request = Request.Builder()
+                    .url(url)
+                    .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    val responseStr = response.body?.string()
+                    if (response.isSuccessful && responseStr != null) {
+                        val json = JSONObject(responseStr)
+                        val arabicText = json
+                            .getJSONArray("candidates")
+                            .getJSONObject(0)
+                            .getJSONObject("content")
+                            .getJSONArray("parts")
+                            .getJSONObject(0)
+                            .getString("text")
+                            .trim()
+                        updateSubtitle(arabicText)
+                    } else {
+                        updateSubtitle("خطأ API (${response.code})")
+                    }
+                }
+            } catch (e: Exception) {
+                updateSubtitle("خطأ: ${e.localizedMessage ?: "اتصال"}")
+            } finally {
+                isTranslating = false
             }
-            ?.addOnFailureListener {
-                updateSubtitle("تعذرت الترجمة مؤقتاً")
-            }
+        }
     }
 
     private fun createNotificationChannel() {
@@ -171,9 +214,9 @@ class SubtitleService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        serviceScope.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         speechRecognizer?.destroy()
-        translator?.close()
         subtitleView?.let { windowManager.removeView(it) }
     }
 }
