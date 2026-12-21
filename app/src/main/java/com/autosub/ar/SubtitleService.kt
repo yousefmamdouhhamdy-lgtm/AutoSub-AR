@@ -40,12 +40,13 @@ class SubtitleService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
         .build()
 
     private var apiKey: String = ""
     private var lastTranslatedText: String = ""
+    private var isTranslating = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -57,7 +58,7 @@ class SubtitleService : Service() {
         createNotificationChannel()
         val notification = Notification.Builder(this, "autosub_channel")
             .setContentTitle("AutoSub AR")
-            .setContentText("الترجمة الفورية (Gemini) قيد التشغيل...")
+            .setContentText("الترجمة الفورية قيد التشغيل...")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .build()
         startForeground(1, notification)
@@ -69,7 +70,7 @@ class SubtitleService : Service() {
     private fun showOverlay() {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         subtitleView = TextView(this).apply {
-            text = "جاري الاستماع للصوت..."
+            text = "جاري الاستماع..."
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#CC000000"))
             textSize = 18f
@@ -113,26 +114,22 @@ class SubtitleService : Service() {
                     override fun onEndOfSpeech() {}
 
                     override fun onError(error: Int) {
-                        mainHandler.postDelayed({ startListening() }, 500)
+                        // انتظار أطول عشان الموبايل والفيديو ما يتقلوش
+                        mainHandler.postDelayed({ startListening() }, 1500)
                     }
 
                     override fun onResults(results: Bundle?) {
                         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         val spoken = matches?.firstOrNull()?.trim()
-                        if (!spoken.isNullOrEmpty() && spoken != lastTranslatedText) {
+                        if (!spoken.isNullOrEmpty() && spoken != lastTranslatedText && !isTranslating) {
                             lastTranslatedText = spoken
                             translateWithGemini(spoken)
                         }
-                        mainHandler.postDelayed({ startListening() }, 300)
+                        mainHandler.postDelayed({ startListening() }, 1000)
                     }
 
                     override fun onPartialResults(partialResults: Bundle?) {
-                        val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        val partial = matches?.firstOrNull()?.trim()
-                        if (!partial.isNullOrEmpty() && partial.split(" ").size >= 3 && partial != lastTranslatedText) {
-                            lastTranslatedText = partial
-                            translateWithGemini(partial)
-                        }
+                        // تم إيقاف الترجمة الجزئية لتخفيف الضغط على الفيديو والـ API
                     }
 
                     override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -141,11 +138,11 @@ class SubtitleService : Service() {
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
                 }
                 speechRecognizer?.startListening(intent)
             } catch (e: Exception) {
-                updateSubtitle("خطأ في الميكروفون: ${e.message}")
+                updateSubtitle("خطأ ميكروفون: ${e.message}")
             }
         }
     }
@@ -156,10 +153,11 @@ class SubtitleService : Service() {
             return
         }
 
+        isTranslating = true
         serviceScope.launch {
             try {
                 val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$apiKey"
-                val prompt = "Translate the following English subtitle into concise, natural Arabic. Output ONLY the Arabic translation with no explanation:\n$englishText"
+                val prompt = "Translate this English subtitle into natural concise Arabic. Output ONLY the Arabic translation:\n$englishText"
 
                 val bodyJson = JSONObject().apply {
                     put("contents", JSONArray().apply {
@@ -192,11 +190,13 @@ class SubtitleService : Service() {
                             .trim()
                         updateSubtitle(arabicText)
                     } else {
-                        updateSubtitle("خطأ API: ${response.code}")
+                        updateSubtitle("خطأ API (${response.code})")
                     }
                 }
             } catch (e: Exception) {
-                updateSubtitle("خطأ اتصال بالترجمة")
+                updateSubtitle("خطأ: ${e.localizedMessage ?: "اتصال"}")
+            } finally {
+                isTranslating = false
             }
         }
     }
